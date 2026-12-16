@@ -10,6 +10,12 @@ final class OpenDocument: ObservableObject, Identifiable {
     @Published private(set) var isDirty = false
     /// File name, or "Untitled 2".
     @Published private(set) var displayName: String
+    @Published private(set) var isFindOpen = false
+    @Published private(set) var findQuery = ""
+    @Published private(set) var findCount = 0
+    @Published private(set) var findIndex = -1
+    @Published private(set) var findFocusRequest = 0
+    @Published private(set) var isFindFieldFocused = false
     private(set) var file: MarkdownDocument
     /// Bytes last read from or written to disk; nil for Untitled. A save compares the disk with these.
     private(set) var diskData: Data?
@@ -38,6 +44,7 @@ final class OpenDocument: ObservableObject, Identifiable {
     private var savesInFlight = 0
     /// The tab is gone (`close`): a `saveAll` that listed it earlier must not autosave it.
     private var isClosed = false
+    private var findGeneration = 0
 
     init(untitledName: String) {
         displayName = untitledName
@@ -77,8 +84,120 @@ final class OpenDocument: ObservableObject, Identifiable {
         let made = EditorController(text: text, mode: mode, documentDirectory: url?.deletingLastPathComponent())
         made.setZoom(zoom)
         made.onTextChange = { [weak self] in self?.editorChanged($0) }
+        made.preserveFindFocusOnReady = { [weak self] in self?.isFindOpen == true && self?.isFindFieldFocused == true }
+        made.isFindBarClosed = { [weak self] in self?.isFindOpen != true }
+        made.onReady = { [weak self] in
+            guard let self, self.isFindOpen else { return }
+            self.search(self.findQuery, preferredIndex: self.findIndex, shouldScroll: false, selectFallback: !self.isFindFieldFocused)
+        }
+        made.onFindChange = { [weak self] result in
+            guard let self, self.isFindOpen else { return }
+            self.applyFindResult(result)
+        }
         controller = made
         return made
+    }
+
+    func openFind(useSelection: Bool = true) async {
+        if useSelection, !isFindOpen, let selected = await controller?.selectionText(), !selected.isEmpty {
+            findQuery = selected
+        }
+        isFindOpen = true
+        findFocusRequest += 1
+        search(findQuery, preferredIndex: findIndex < 0 ? 0 : findIndex)
+    }
+
+    func openFindAndStep(previous: Bool) async {
+        guard !findQuery.isEmpty else { return }
+        isFindOpen = true
+        findFocusRequest += 1
+        findGeneration += 1
+        let generation = findGeneration
+        guard let controller else { return }
+        let result = await controller.find(findQuery, preferredIndex: findIndex < 0 ? 0 : findIndex, generation: generation)
+        guard generation == findGeneration else { return }
+        applyFindResult(result)
+        stepFind(previous: previous)
+    }
+
+    func setFindQuery(_ query: String) {
+        search(query, preferredIndex: 0, debounce: true)
+    }
+
+    func setFindFieldFocused(_ focused: Bool) { isFindFieldFocused = focused }
+
+    func findBarDidDeactivate() { isFindFieldFocused = false }
+
+    func useSelectionForFind(_ query: String) {
+        guard !query.isEmpty else { return }
+        findQuery = query
+        if !isFindOpen {
+            findIndex = -1
+            findCount = 0
+        }
+        guard isFindOpen, let controller else { return }
+        findGeneration += 1
+        let generation = findGeneration
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller else { return }
+            let result = await controller.useSelectionForFind(query, generation: generation)
+            guard generation == self.findGeneration else { return }
+            self.applyFindResult(result)
+        }
+    }
+
+    private func search(_ query: String, preferredIndex: Int, debounce: Bool = false, shouldScroll: Bool = true, selectFallback: Bool = false) {
+        findQuery = query
+        findGeneration += 1
+        let generation = findGeneration
+        guard isFindOpen, let controller else {
+            findCount = 0
+            findIndex = -1
+            return
+        }
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller else { return }
+            if debounce { try? await Task.sleep(for: .milliseconds(100)) }
+            guard generation == self.findGeneration else { return }
+            let result = await controller.find(query, preferredIndex: preferredIndex, generation: generation, shouldScroll: shouldScroll, selectFallback: selectFallback)
+            guard generation == self.findGeneration else { return }
+            self.applyFindResult(result)
+        }
+    }
+
+    func findNext() {
+        stepFind(previous: false)
+    }
+
+    func findPrevious() {
+        stepFind(previous: true)
+    }
+
+    private func stepFind(previous: Bool) {
+        guard isFindOpen, let controller else { return }
+        findGeneration += 1
+        let generation = findGeneration
+        Task { @MainActor [weak self, weak controller] in
+            guard let self, let controller else { return }
+            let result = previous ? await controller.findPrevious(generation: generation) : await controller.findNext(generation: generation)
+            guard generation == self.findGeneration else { return }
+            self.applyFindResult(result)
+        }
+    }
+
+    func closeFind() {
+        guard isFindOpen else { return }
+        isFindOpen = false
+        findGeneration += 1
+        isFindFieldFocused = false
+        if let controller {
+            controller.closeFind()
+        }
+    }
+
+    private func applyFindResult(_ result: EditorFindResult) {
+        findCount = result.count
+        findIndex = result.index
     }
 
     /// From `controller.onTextChange`.

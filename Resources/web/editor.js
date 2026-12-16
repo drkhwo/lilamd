@@ -7,12 +7,18 @@
   let generation = 0;
   let dark = false;
   const latencies = [];
+  let findQuery = "";
+  let findRanges = [];
+  let findIndex = -1;
+  let findTimer = null;
+  let findGeneration = 0;
+  let nativeFindGeneration = 0;
 
   function hljsStyle() { return dark ? "github-dark" : "github"; }
 
   function applyBodyTheme() { document.body.classList.toggle("dark", dark); }
 
-  function create(value, mode, scrollRatio) {
+  function create(value, mode, scrollRatio, preserveFocus = false) {
     const gen = ++generation;
     // Debounce of Vditor's "input" (= whole-document Markdown conversion): longer for big files.
     const lines = (value.match(/\n/g) || []).length;
@@ -55,8 +61,11 @@
         v.clearStack(); // record the loaded state as the first undo step right away
         hideEmojiHint(v);
         const root = scroller();
-        if (root) root.focus({ preventScroll: true });
+        if (root && !preserveFocus) root.focus({ preventScroll: true });
         if (scrollRatio) restoreScroll(scrollRatio);
+        observeFindRoot();
+        markBareURLs();
+        if (findQuery) updateFind(findQuery, findIndex, false);
         post({ type: "ready", baseline: v.getValue(), mode: mode });
       },
     });
@@ -265,19 +274,349 @@
     if (s) s.scrollTop = r * (s.scrollHeight - s.clientHeight);
   }
 
-  // Cmd+click on a link opens it in the default browser; a plain click only places the caret.
-  document.addEventListener("click", (e) => {
-    const a = e.target.closest && e.target.closest("a[href]");
-    if (a) e.preventDefault();
-    if (!e.metaKey) return;
-    let url = a ? a.getAttribute("href") : null;
-    const node = e.target.closest && e.target.closest("[data-type='a']");
-    if (!url && node) {
-      const m = node.querySelector(".vditor-ir__marker--link");
-      if (m) url = m.textContent;
+  function findRoot() {
+    return scroller();
+  }
+
+  function clearHighlights() {
+    if (window.CSS && CSS.highlights) {
+      CSS.highlights.delete("mdedit-find");
+      CSS.highlights.delete("mdedit-find-current");
     }
-    if (url) { e.preventDefault(); e.stopPropagation(); post({ type: "openLink", url: url.trim() }); }
+    findRanges = [];
+  }
+
+  function updateFind(query, preferredIndex = findIndex, shouldScroll = true, selectFallback = false) {
+    const retainedOffset = findRanges[findIndex]?.offset;
+    findQuery = query;
+    findGeneration++;
+    clearHighlights();
+    const root = findRoot();
+    if (!root || !query) { findIndex = -1; return { count: 0, index: -1 }; }
+    const matches = [];
+    const styles = new Map();
+    const displayFor = (element) => {
+      if (!styles.has(element)) styles.set(element, getComputedStyle(element));
+      return styles.get(element);
+    };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          if (node.closest("[hidden], .katex-mathml, .sr-only, .visually-hidden")) return NodeFilter.FILTER_REJECT;
+          for (let element = node; element; element = element.parentElement) {
+            if (displayFor(element).display === "none") return NodeFilter.FILTER_REJECT;
+            if (element === root) break;
+          }
+          if (node.matches("[data-type='newline']")) return NodeFilter.FILTER_SKIP;
+          if (node.nodeName === "BR") return NodeFilter.FILTER_ACCEPT;
+          return NodeFilter.FILTER_SKIP;
+        }
+        const parent = node.parentElement;
+        if (!parent || parent.closest("script, style, .vditor-toolbar, .vditor-hint, .vditor-ir__marker")) return NodeFilter.FILTER_REJECT;
+        if (parent.closest(".katex-mathml, .sr-only, .visually-hidden, [hidden]")) return NodeFilter.FILTER_REJECT;
+        for (let element = parent; element; element = element.parentElement) {
+          const style = displayFor(element);
+          if (style.display === "none" || style.visibility === "hidden" || style.contentVisibility === "hidden" ||
+              (style.position === "absolute" && (style.clip !== "auto" && style.clip !== "none" || style.clipPath !== "none" || element.offsetWidth <= 1 || element.offsetHeight <= 1))) return NodeFilter.FILTER_REJECT;
+          if (element === root) break;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const nodes = [];
+    let text = "";
+    const blockFor = (node) => {
+      for (let element = node.parentElement; element; element = element.parentElement) {
+        const display = displayFor(element).display;
+        if (!["inline", "inline-block", "inline-flex", "inline-grid", "contents"].includes(display)) return element;
+        if (element === root) break;
+      }
+      return root;
+    };
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        text += "\n";
+        continue;
+      }
+      const block = blockFor(node);
+      if (nodes.length && block !== nodes[nodes.length - 1].block) text += "\n";
+      const start = text.length;
+      text += node.textContent;
+      nodes.push({ node, start, end: text.length, block });
+    }
+
+    const locate = (offset) => {
+      let low = 0, high = nodes.length - 1;
+      while (low <= high) {
+        const middle = (low + high) >> 1;
+        const item = nodes[middle];
+        if (offset < item.start) high = middle - 1;
+        else if (offset > item.end || (offset === item.end && middle < nodes.length - 1)) low = middle + 1;
+        else return { node: item.node, offset: Math.max(0, Math.min(item.end - item.start, offset - item.start)) };
+      }
+      return null;
+    };
+    const expression = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+    let match;
+    let count = 0;
+    while ((match = expression.exec(text))) {
+      count = Math.min(10000, count + 1);
+      if (matches.length < 10000) {
+        const start = locate(match.index), end = locate(match.index + match[0].length);
+        if (start && end) {
+          const range = document.createRange();
+          range.setStart(start.node, start.offset);
+          range.setEnd(end.node, end.offset);
+          matches.push({ range, offset: match.index });
+        }
+      }
+      if (!match[0].length) expression.lastIndex++;
+    }
+    findRanges = matches;
+    findRanges.count = count;
+
+    if (!matches.length) { findIndex = -1; return { count, index: -1 }; }
+    if (!shouldScroll && retainedOffset !== undefined) {
+      findIndex = matches.findIndex(item => item.offset >= retainedOffset);
+      if (findIndex < 0) findIndex = matches.length - 1;
+    } else {
+      findIndex = ((preferredIndex % matches.length) + matches.length) % matches.length;
+    }
+    if (window.CSS && CSS.highlights && typeof Highlight === "function") {
+      const highlight = new Highlight();
+      for (const item of matches) highlight.add(item.range);
+      CSS.highlights.set("mdedit-find", highlight);
+      CSS.highlights.set("mdedit-find-current", new Highlight(matches[findIndex].range));
+    } else if (shouldScroll || (selectFallback && !inInputEvent && !composing)) {
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(matches[findIndex].range);
+    }
+    if (shouldScroll) scrollToFind();
+    return { count, index: findIndex };
+  }
+
+  function scrollToFind() {
+    const current = findRanges[findIndex];
+    if (!current) return;
+    const rect = current.range.getBoundingClientRect();
+    const root = scroller();
+    const bounds = root && root.getBoundingClientRect();
+    if (bounds && (rect.top < bounds.top || rect.bottom > bounds.bottom)) {
+      current.range.startContainer.parentElement?.scrollIntoView({ block: "center" });
+    }
+  }
+
+  function stepFind(delta) {
+    if (!findRanges.length) return { count: findRanges.count || 0, index: -1 };
+    findIndex = (findIndex + delta + findRanges.length) % findRanges.length;
+    if (window.CSS && CSS.highlights && typeof Highlight === "function") CSS.highlights.set("mdedit-find-current", new Highlight(findRanges[findIndex].range));
+    else { const selection = getSelection(); selection.removeAllRanges(); selection.addRange(findRanges[findIndex].range); }
+    scrollToFind();
+    return { count: findRanges.count || findRanges.length, index: findIndex };
+  }
+
+  function selectionText() {
+    const root = scroller();
+    const selection = getSelection();
+    return selection && root && root.contains(selection.anchorNode) ? selection.toString() : "";
+  }
+
+  function closeFind() {
+    const root = findRoot();
+    if (findRanges[findIndex]) {
+      const range = findRanges[findIndex].range;
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    clearHighlights();
+    if (root && root.focus) root.focus({ preventScroll: true });
+  }
+
+  function scheduleFindRecount() {
+    const root = scroller();
+    if (!findQuery || !root) return;
+    clearTimeout(findTimer);
+    const generation = findGeneration;
+    findTimer = setTimeout(() => {
+      if (generation !== findGeneration || !findQuery) return;
+      const offset = findRanges[findIndex]?.offset || 0;
+      const rootScrollTop = scroller()?.scrollTop;
+      const result = updateFind(findQuery, 0, false);
+      const recountGeneration = findGeneration;
+      if (findRanges.length) {
+        findIndex = findRanges.findIndex(item => item.offset >= offset);
+        if (findIndex < 0) findIndex = findRanges.length - 1;
+        if (window.CSS && CSS.highlights && typeof Highlight === "function") CSS.highlights.set("mdedit-find-current", new Highlight(findRanges[findIndex].range));
+      }
+      if (rootScrollTop !== undefined && scroller()) scroller().scrollTop = rootScrollTop;
+      if (generation + 1 === recountGeneration && recountGeneration === findGeneration) {
+        post({ type: "find", query: findQuery, count: result.count, index: findIndex, generation: nativeFindGeneration });
+      }
+    }, 180);
+  }
+
+  document.addEventListener("input", (event) => {
+    const root = scroller();
+    if (root === event.target || root?.contains(event.target)) scheduleFindRecount();
   }, true);
+  let observedRoot = null;
+  const findObserver = new MutationObserver(() => { scheduleFindRecount(); scheduleMarkBareURLs(); });
+  function observeFindRoot() {
+    const root = findRoot();
+    if (root === observedRoot) return;
+    findObserver.disconnect();
+    observedRoot = root;
+    if (root) findObserver.observe(root, { subtree: true, childList: true, characterData: true });
+  }
+
+  // Links (Visual mode). A click opens the link in the default browser and leaves the caret where it was.
+  // While the caret is already inside the link, a click only moves the caret; Cmd+click opens it anyway.
+  // Vditor renders a bare URL as plain text, so it is found by its text and painted with a CSS highlight.
+  // One URL can span several nodes: Vditor splits text nodes at the caret and does not join them back, and it wraps
+  // an escape (\_) and an entity (&amp;) in elements of their own. textRun reads them as one text.
+  const URL_RE = /https?:\/\/[^\s<>"`\u200b\u3000-\u303f\uff00-\uffef]+/gi; // full-width punctuation ends a URL
+  const WRAPPED = "[data-type='backslash'], [data-type='html-entity']";
+  const isText = (node) => !!node && node.nodeType === Node.TEXT_NODE;
+  const joins = (node) => isText(node) || (!!node && node.nodeType === Node.ELEMENT_NODE && node.matches(WRAPPED));
+  function textRun(textNode) {
+    let first = textNode.parentElement.closest(WRAPPED) || textNode;
+    while (joins(first.previousSibling)) first = first.previousSibling;
+    const nodes = [];
+    let next = first;
+    for (; joins(next); next = next.nextSibling) {
+      if (isText(next)) { nodes.push(next); continue; }
+      const walker = document.createTreeWalker(next, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) if (!walker.currentNode.parentElement.closest(".vditor-ir__marker")) nodes.push(walker.currentNode);
+    }
+    return { nodes, parent: first.parentElement, next };
+  }
+
+  function bareURLs({ nodes, parent, next }) {
+    const text = nodes.map((n) => n.nodeValue).join("");
+    if (!text.includes("://") || parent.closest("code, a, .vditor-ir__marker, .vditor-ir__preview, [data-type='a']")) return [];
+    const boundary = (offset) => {
+      let i = 0;
+      while (offset > nodes[i].length) offset -= nodes[i++].length;
+      return [nodes[i], offset];
+    };
+    const sel = getSelection();
+    const at = nodes.indexOf(sel.focusNode);
+    const caret = at < 0 || !sel.isCollapsed ? -1 : nodes.slice(0, at).reduce((sum, n) => sum + n.length, sel.focusOffset);
+    const urls = [];
+    for (const m of text.matchAll(URL_RE)) {
+      // Cut by formatting (https://x.com/*a*/b): the rest of the URL is unknown, so it is not a link.
+      if (m.index + m[0].length === text.length && next?.nodeType === Node.ELEMENT_NODE && !/^W?BR$/.test(next.tagName)) continue;
+      let url = m[0];
+      // Closing punctuation belongs to the sentence; ")" belongs to the URL only when it is paired there.
+      while (/[?!.,:;*_~'\]»”’…]$/.test(url) || (url.endsWith(")") && url.split(")").length > url.split("(").length)) url = url.slice(0, -1);
+      const end = m.index + url.length;
+      const range = document.createRange();
+      range.setStart(...boundary(m.index));
+      range.setEnd(...boundary(end));
+      urls.push({ url, range, editing: caret > m.index && caret < end });
+    }
+    return urls;
+  }
+
+  function referenceURL(node) {
+    const marker = node.querySelector(":scope > .vditor-ir__marker--link"); // "[label]"; absent in the short form [label]
+    const label = (marker || node).textContent.slice(1, -1).trim().toLowerCase();
+    for (const block of scroller().querySelectorAll("[data-type='link-ref-defs-block']")) {
+      for (const def of block.textContent.matchAll(/^\[([^\]]+)\]:\s*(\S+)/gm)) {
+        if (def[1].trim().toLowerCase() === label) return def[2];
+      }
+    }
+    return null;
+  }
+
+  // By the caret, not by Vditor's "expand" class alone: the class sits on the outermost node (a heading, bold text)
+  // and goes away when the window loses the focus. A selection counts only while the link source is shown.
+  function isEditing(node) {
+    const sel = getSelection();
+    if (!node.contains(sel.focusNode) || (!sel.isCollapsed && !node.closest(".vditor-ir__node--expand"))) return false;
+    const before = document.createRange();
+    before.setStart(node, 0);
+    before.setEnd(sel.focusNode, sel.focusOffset);
+    const length = before.toString().length;
+    return length > 0 && length < node.textContent.length;
+  }
+
+  // The link under the mouse: its URL and whether the caret is inside it. Only links that the app opens count.
+  function linkAt(e) {
+    const link = findLink(e);
+    return link && /^(https?|mailto):/i.test(link.url.trim()) ? link : null;
+  }
+  function findLink(e) {
+    const root = scroller();
+    if (!root || vditor.getCurrentMode() !== "ir" || !e.target.closest || !root.contains(e.target)) return null;
+    const a = e.target.closest("a[href]");
+    if (a) return { url: a.getAttribute("href"), editing: false };
+    const node = e.target.closest("[data-type='a'], [data-type='link-ref']");
+    if (node) {
+      const url = node.dataset.type === "a" ? node.querySelector(":scope > .vditor-ir__marker--link")?.textContent : referenceURL(node);
+      return url ? { url, editing: isEditing(node) } : null;
+    }
+    const text = document.caretRangeFromPoint(e.clientX, e.clientY)?.startContainer;
+    if (!isText(text) || !root.contains(text)) return null;
+    for (const { url, range, editing } of bareURLs(textRun(text))) {
+      const hit = Array.from(range.getClientRects()).some((r) =>
+        e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
+      if (hit) return { url, editing };
+    }
+    return null;
+  }
+
+  let pressed = null; // state before the mouse button moved the caret
+  document.addEventListener("mousedown", (e) => {
+    const sel = getSelection();
+    pressed = { x: e.clientX, y: e.clientY, editing: !!linkAt(e)?.editing, range: sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null };
+  }, true);
+  document.addEventListener("click", (e) => {
+    if (e.target.closest && e.target.closest("a[href]")) e.preventDefault();
+    const link = linkAt(e);
+    if (!link) return;
+    // Not `isCollapsed`: a click on selected text arrives before WebKit clears the selection.
+    const dragged = !!pressed && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > 3;
+    const plain = e.detail <= 1 && !e.shiftKey && !e.altKey && !e.ctrlKey && !dragged && !pressed?.editing;
+    if (!e.metaKey && !plain) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (pressed?.range && scroller().contains(pressed.range.startContainer)) {
+      const sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(pressed.range);
+    }
+    post({ type: "openLink", url: link.url.trim() });
+  }, true);
+  document.addEventListener("mousemove", (e) => {
+    const link = e.buttons ? null : linkAt(e);
+    document.body.classList.toggle("link-hover", !!link && (e.metaKey || !link.editing));
+  }, true);
+
+  let linkTimer = null;
+  function markBareURLs() {
+    clearTimeout(linkTimer);
+    linkTimer = null;
+    if (!window.CSS || !CSS.highlights || typeof Highlight !== "function") return;
+    CSS.highlights.delete("mdedit-url");
+    const root = scroller();
+    if (!root || vditor.getCurrentMode() !== "ir") return;
+    const highlight = new Highlight();
+    highlight.priority = -1; // under the find highlights
+    const seen = new Set();
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (seen.has(walker.currentNode)) continue;
+      const run = textRun(walker.currentNode);
+      run.nodes.forEach((n) => seen.add(n));
+      for (const { range } of bareURLs(run)) highlight.add(range);
+    }
+    if (highlight.size) CSS.highlights.set("mdedit-url", highlight);
+  }
+  function scheduleMarkBareURLs() { clearTimeout(linkTimer); linkTimer = setTimeout(markBareURLs, 200); }
 
   // Cmd+= / Cmd+- belong to View > Zoom. Stop Vditor seeing them, then let AppKit route them to the menu. Vditor's own Cmd+= / Cmd+-
   // (table: add / delete row; heading: level up / down) move to Opt+Cmd+= / Opt+Cmd+-, re-sent here as
@@ -286,6 +625,12 @@
   // "+" / "_", Vditor on macOS matches "=" / "-". preventDefault keeps WebKit from passing the key back to AppKit;
   // the app-wide key monitor forwards the physical key codes to this web view before the Zoom menu can see them.
   document.addEventListener("keydown", (e) => {
+    const key = e.key.toLowerCase();
+    if (e.metaKey && !e.altKey && !e.ctrlKey &&
+        ((key === "g") || (key === "e" && !e.shiftKey))) {
+      e.stopImmediatePropagation();
+      return;
+    }
     if (e.isTrusted && e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey &&
         (e.code === "Equal" || e.code === "Minus")) {
       e.stopImmediatePropagation();
@@ -335,13 +680,19 @@
       restoreScroll(r);
       post({ type: "ready", baseline: vditor.getValue(), mode: vditor.getCurrentMode() === "sv" ? "source" : "visual" });
     },
-    setMode(mode, value) { const r = scrollRatio(); create(value, mode, r); },
+    setMode(mode, value, preserveFocus = false) { const r = scrollRatio(); create(value, mode, r, preserveFocus); },
     setTheme(isDark) {
       dark = !!isDark; applyBodyTheme();
       if (vditor) vditor.setTheme(dark ? "dark" : "classic", dark ? "dark" : "light", hljsStyle());
     },
     undo() { if (vditor) vditor.vditor.undo.undo(vditor.vditor); },
     redo() { if (vditor) vditor.vditor.undo.redo(vditor.vditor); },
+    find(query, index = 0, generation = 0, shouldScroll = true, selectFallback = false) { nativeFindGeneration = generation; observeFindRoot(); return updateFind(query, index, shouldScroll, selectFallback); },
+    findNext(generation = nativeFindGeneration) { nativeFindGeneration = generation; return stepFind(1); },
+    findPrevious(generation = nativeFindGeneration) { nativeFindGeneration = generation; return stepFind(-1); },
+    clearFind() { findQuery = ""; closeFind(); findIndex = -1; },
+    selectionText,
+    markBareURLs,
     getValue() { return vditor ? vditor.getValue() : null; },
     get instance() { return vditor; },
     root() { return scroller(); },

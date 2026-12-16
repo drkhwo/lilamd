@@ -7,6 +7,13 @@ body { background: #fafbfc; }
 body.dark { background: #2f363d; }
 .vditor-ir pre.vditor-reset, .vditor-wysiwyg pre.vditor-reset, .vditor-sv { background-color: var(--textarea-background-color); }
 #editor { height: 100%; }
+/* Bare URLs have the color of Vditor's own links (.vditor-ir__link); the pointer shows that a click opens the link. */
+::highlight(mdedit-url) { color: var(--ir-bracket-color); }
+body.link-hover .vditor-ir pre.vditor-reset { cursor: pointer; }
+::highlight(mdedit-find) { background-color: rgba(255, 193, 7, 0.38); color: inherit; }
+::highlight(mdedit-find-current) { background-color: rgba(255, 145, 0, 0.68); color: inherit; }
+body.dark ::highlight(mdedit-find) { background-color: rgba(255, 193, 7, 0.28); }
+body.dark ::highlight(mdedit-find-current) { background-color: rgba(255, 145, 0, 0.58); }
 .vditor { border: none !important; }
 .vditor-toolbar { display: none !important; }
 .vditor-reset { font-size: 15px; }

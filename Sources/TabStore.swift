@@ -12,20 +12,47 @@ final class TabStore: ObservableObject {
     @Published private(set) var shown: Set<OpenDocument.ID> = []
     /// `var`: a test swaps in a fake on the app's own store (Close Tab from the menu, CLOSE-3).
     var prompter: SavePrompting
-    /// Tests: false, so the Open Recent menu of the installed app (same bundle id) stays clean.
+    let historyStore: HistoryStore?
+    /// Test hook to suppress history updates for unrelated tab behavior.
     var recordsRecents = true
     /// Tabs whose conflict sheet is on screen (one sheet per tab).
     private var askingConflict: Set<OpenDocument.ID> = []
     /// Closes in progress: a second close of the same tab waits for the first one (one "Save?" sheet, CLOSE-6).
     private var closing: [OpenDocument.ID: Task<Bool, Never>] = [:]
 
-    init(prompter: SavePrompting) {
+    init(prompter: SavePrompting, historyStore: HistoryStore? = nil) {
         self.prompter = prompter
+        self.historyStore = historyStore
     }
 
     /// In tab bar order.
     var tabs: [OpenDocument] { order.compactMap(document) }
     var active: OpenDocument? { activeID.flatMap(document) }
+    var contentState: MainWindowContentState { order.isEmpty ? .startScreen : .editor }
+
+    /// A quit snapshot contains only file tabs, in their current tab-bar order.
+    func fileSessionSnapshot() -> FileTabSnapshot {
+        let fileTabs = tabs.filter { $0.url != nil }
+        let activeFile = active.flatMap { $0.url == nil ? nil : $0.url }
+        return FileTabSnapshot(files: fileTabs.compactMap(\.url), activeFile: activeFile)
+    }
+
+    /// Restores surviving files in order. Missing or unreadable files are skipped; if the saved
+    /// active file did not survive, the last successfully restored file becomes active.
+    @discardableResult
+    func restoreFiles(_ urls: [URL], activeFile: URL?) -> [OpenDocument] {
+        var restored: [OpenDocument] = []
+        for url in urls {
+            guard let document = try? open(url, activate: false) else { continue }
+            restored.append(document)
+        }
+        guard let last = restored.last else { return restored }
+        let selected = activeFile.flatMap { activeURL in
+            restored.first { doc in doc.url.map(Self.canonical) == Self.canonical(activeURL) }
+        } ?? last
+        activate(selected.id)
+        return restored
+    }
 
     func document(_ id: OpenDocument.ID) -> OpenDocument? {
         documents.first { $0.id == id }
@@ -40,6 +67,7 @@ final class TabStore: ObservableObject {
     @discardableResult
     func open(_ url: URL, activate: Bool = true) throws -> OpenDocument {
         if let existing = tab(for: url) {
+            noteRecent(url)
             if activate { self.activate(existing.id) }
             return existing
         }
@@ -267,6 +295,11 @@ final class TabStore: ObservableObject {
 
     private func noteRecent(_ url: URL) {
         guard recordsRecents else { return }
-        RecentDocuments.shared.note(url)
+        historyStore?.noteOpen(url)
     }
+}
+
+enum MainWindowContentState: Equatable {
+    case startScreen
+    case editor
 }

@@ -32,7 +32,7 @@ struct MDEditorApp: App {
                     .keyboardShortcut("n", modifiers: .command)
                 Button("Open…") { appDelegate.openDocument() }
                     .keyboardShortcut("o", modifiers: .command)
-                OpenRecentMenu { appDelegate.openRecent($0) }
+                OpenRecentMenu(history: appDelegate.historyStore) { appDelegate.openRecent($0) }
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Close Tab") { appDelegate.closeTab() }
@@ -47,6 +47,19 @@ struct MDEditorApp: App {
                     .keyboardShortcut("z", modifiers: .command)
                 Button("Redo") { EditorController.forKeyWindow()?.redo() }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
+            CommandGroup(after: .textEditing) {
+                Menu("Find") {
+                    Button("Find…") { appDelegate.find() }
+                        .keyboardShortcut("f", modifiers: .command)
+                    Button("Find Next") { appDelegate.findNext() }
+                        .keyboardShortcut("g", modifiers: .command)
+                    Button("Find Previous") { appDelegate.findPrevious() }
+                        .keyboardShortcut("g", modifiers: [.command, .shift])
+                    Divider()
+                    Button("Use Selection for Find") { appDelegate.useSelectionForFind() }
+                        .keyboardShortcut("e", modifiers: .command)
+                }
             }
             CommandGroup(before: .toolbar) {
                 Toggle("Visual", isOn: Binding(get: { mode == .visual }, set: { _ in mode = .visual }))
@@ -86,47 +99,18 @@ struct MDEditorApp: App {
     }
 }
 
-/// File > Open Recent: the system list of the app (`NSDocumentController.recentDocumentURLs`), published for the menu.
-@MainActor
-final class RecentDocuments: ObservableObject {
-    static let shared = RecentDocuments()
-    @Published private(set) var urls: [URL]
-    /// Tests pass their own list: the system one is shared with the installed app (same bundle id).
-    private let source: () -> [URL]
-
-    init(source: @escaping () -> [URL] = { NSDocumentController.shared.recentDocumentURLs }) {
-        self.source = source
-        urls = source()
-    }
-
-    func note(_ url: URL) {
-        NSDocumentController.shared.noteNewRecentDocumentURL(url)
-        urls = source()
-    }
-
-    /// The system list may have changed (a moved file resolves to its new path): read it again.
-    func refresh() {
-        urls = source()
-    }
-
-    func clear() {
-        NSDocumentController.shared.clearRecentDocuments(nil)
-        urls = []
-    }
-}
-
 private struct OpenRecentMenu: View {
-    @ObservedObject private var recents = RecentDocuments.shared
+    @ObservedObject var history: HistoryStore
     let open: (URL) -> Void
 
     var body: some View {
         Menu("Open Recent") {
-            ForEach(recents.urls, id: \.self) { url in
-                Button(url.lastPathComponent) { open(url) }
+            ForEach(history.menuRecords) { record in
+                Button(record.displayName) { open(history.url(for: record)) }
             }
             Divider()
-            Button("Clear Menu") { recents.clear() }
-                .disabled(recents.urls.isEmpty)
+            Button("Clear Menu") { history.clearRecents() }
+                .disabled(history.recent.isEmpty)
         }
     }
 }

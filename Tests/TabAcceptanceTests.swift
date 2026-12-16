@@ -267,7 +267,7 @@ final class TabAcceptanceTests: XCTestCase {
 
     // MARK: Links
 
-    /// TB-34: a plain click does nothing and ⌘-click opens the link, in a tab's own editor.
+    /// TB-34: a click and a ⌘-click open the link, in a tab's own editor.
     func testLinkClickInTab() async throws {
         let a = try file("a.md", "See [site](https://example.com) now.\n")
         wc.open([a])
@@ -280,12 +280,11 @@ final class TabAcceptanceTests: XCTestCase {
         const link = document.querySelector('.vditor-ir [data-type=a] .vditor-ir__link');
         link.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, metaKey: meta}));
         """
+        let site = URL(string: "https://example.com")!
         try await controller.evaluate(click, arguments: ["meta": false])
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(opened, [])
+        try await waitUntil(3, "link opened by a click") { opened == [site] }
         try await controller.evaluate(click, arguments: ["meta": true])
-        try await waitUntil(3, "link opened") { !opened.isEmpty }
-        XCTAssertEqual(opened, [URL(string: "https://example.com")!])
+        try await waitUntil(3, "link opened by a ⌘-click") { opened == [site, site] }
         XCTAssertFalse(doc.isDirty)
     }
 }

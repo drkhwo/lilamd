@@ -55,6 +55,15 @@ final class TabWindowTests: XCTestCase {
         try await waitUntil(20, "editor of \(doc.displayName) ready") { doc.controller?.isReady == true }
     }
 
+    private func findField(in view: NSView?) -> NSView? {
+        guard let view else { return nil }
+        if let field = view as? NSTextField, field.placeholderString == "Find" { return field }
+        for child in view.subviews {
+            if let match = findField(in: child) { return match }
+        }
+        return nil
+    }
+
     @discardableResult
     private func js(_ doc: OpenDocument, _ code: String, _ args: [String: Any] = [:]) async throws -> Any? {
         try await XCTUnwrap(doc.controller).evaluate(code, arguments: args)
@@ -112,6 +121,43 @@ final class TabWindowTests: XCTestCase {
         XCTAssertFalse(window.isReleasedWhenClosed)
     }
 
+    /// The active document publishes find visibility independently from TabStore.
+    func testFindBarTracksActiveDocumentWithoutModeChange() async throws {
+        let second = store.newUntitled()
+        let first = store.newUntitled()
+        XCTAssertEqual(store.activeID, first.id)
+        let window = try XCTUnwrap(wc.window)
+        let hostedView = try XCTUnwrap(window.contentViewController?.view)
+
+        wc.find()
+        try await waitUntil(3, "find field appears for active Visual tab") {
+            hostedView.layoutSubtreeIfNeeded()
+            return self.findField(in: hostedView) != nil
+        }
+
+        first.closeFind()
+        try await waitUntil(3, "find field disappears after close") {
+            hostedView.layoutSubtreeIfNeeded()
+            return self.findField(in: hostedView) == nil
+        }
+
+        await first.openFind()
+        try await waitUntil(3, "find field reappears for first tab") {
+            hostedView.layoutSubtreeIfNeeded()
+            return self.findField(in: hostedView) != nil
+        }
+        store.activate(second.id)
+        try await waitUntil(3, "closed second tab has no find field") {
+            hostedView.layoutSubtreeIfNeeded()
+            return self.findField(in: hostedView) == nil
+        }
+        store.activate(first.id)
+        try await waitUntil(3, "first tab restores its find field") {
+            hostedView.layoutSubtreeIfNeeded()
+            return self.findField(in: hostedView) != nil
+        }
+    }
+
     /// Risk 4 of ARCH 2.9: the Visual / Source picker reaches the AppKit window's toolbar.
     func testModePickerIsInTheToolbar() async throws {
         let a = try file("a.md", "Alpha\n")
@@ -155,8 +201,8 @@ final class TabWindowTests: XCTestCase {
         XCTAssertNotNil(docC.controller, "a hidden tab keeps its web view")
     }
 
-    /// TB-10, TB-12: ⌘W closes the active tab; after the last one the window is hidden.
-    func testCmdWClosesActiveTabThenHidesWindow() async throws {
+    /// TB-10: ⌘W closes the active tab; after the last one the same visible window shows the start screen.
+    func testCmdWClosesActiveTabThenShowsStartScreen() async throws {
         try requireForeground()
         let a = try file("a.md", "Alpha\n")
         let b = try file("b.md", "Beta\n")
@@ -167,7 +213,8 @@ final class TabWindowTests: XCTestCase {
         XCTAssertEqual(store.active?.url, a)
         try await key("w", keyCode: 13, flags: .command)
         try await waitUntil(5, "last tab closed") { self.store.tabs.isEmpty }
-        XCTAssertEqual(wc.window?.isVisible, false)
+        XCTAssertEqual(store.contentState, .startScreen)
+        XCTAssertEqual(wc.window?.isVisible, true)
         XCTAssertEqual(fake.calls, [], "clean tabs close without questions")
     }
 
@@ -372,8 +419,7 @@ final class TabWindowTests: XCTestCase {
         XCTAssertEqual(store.activeID, untitled.id, "the question is about the visible tab")
     }
 
-    /// TB-31 (changed by Stas 05.11): the red button writes a dirty file tab without a question, like ⌘W,
-    /// closes the tab and hides the window.
+    /// TB-31: the red button writes a dirty file tab without a question, then really closes the window.
     func testRedButtonWritesDirtyFileTabWithoutQuestion() async throws {
         OpenDocument.autosaveDelay = .seconds(60)
         let a = try file("a.md", "Alpha\n")
@@ -383,11 +429,14 @@ final class TabWindowTests: XCTestCase {
         try await type(" red", after: "Alpha", in: doc)
         try await waitUntil(5, "edit") { doc.isDirty }
         fake.closeChoice = .cancel // would keep the tab if it were asked
-        wc.window?.performClose(nil)
+        let window = try XCTUnwrap(wc.window)
+        let closedWindow = XCTNSNotificationExpectation(name: NSWindow.willCloseNotification, object: window)
+        window.performClose(nil)
         try await waitUntil(5, "tab closed") { self.store.tabs.isEmpty }
         XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), "Alpha red\n")
         XCTAssertEqual(fake.calls, [])
-        try await waitUntil(2, "window hidden") { self.wc.window?.isVisible == false }
+        await fulfillment(of: [closedWindow], timeout: 5)
+        XCTAssertFalse(window.isVisible)
     }
 
     /// TB-11 (changed by Stas 05.11): ⌘W on a dirty file tab writes the file and closes the tab, no question.

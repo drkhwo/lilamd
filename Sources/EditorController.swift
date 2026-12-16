@@ -1,6 +1,12 @@
 import AppKit
 import WebKit
 
+struct EditorFindResult: Equatable {
+    let count: Int
+    /// Zero-based, or -1 when there is no current match.
+    let index: Int
+}
+
 /// Owns the WKWebView with Vditor and keeps the document text in sync with it.
 @MainActor
 final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
@@ -14,6 +20,8 @@ final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDele
     private(set) var zoom = 1.0
     private var preserver: SourcePreserver?
     private var appearanceObservation: NSKeyValueObservation?
+    private var findQuery = ""
+    private var findGeneration = 0
 
     /// Called when the user changed the document in the editor.
     var onTextChange: ((String) -> Void)?
@@ -25,6 +33,9 @@ final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDele
     /// Per-character editor work: from the moment the page sees the keydown to input handled (no queueing).
     private(set) var processing: [Double] = []
     var onReady: (() -> Void)?
+    var onFindChange: ((EditorFindResult) -> Void)?
+    var preserveFindFocusOnReady: (() -> Bool)?
+    var isFindBarClosed: (() -> Bool)?
     /// Files dropped on the editor: they open as tabs instead of being loaded by the web view.
     var onOpenFiles: (([URL]) -> Void)? {
         get { (webView as? EditorWebView)?.onOpenFiles }
@@ -84,7 +95,8 @@ final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDele
         mode = newMode
         guard isReady else { return }
         preserver = nil
-        call("mdeditor.setMode(mode, value)", ["mode": newMode.rawValue, "value": SourcePreserver.editorText(for: text)])
+        call("mdeditor.setMode(mode, value, preserveFocus)", ["mode": newMode.rawValue, "value": SourcePreserver.editorText(for: text),
+                                                               "preserveFocus": preserveFindFocusOnReady?() == true])
     }
 
     func setZoom(_ newZoom: Double) {
@@ -97,6 +109,55 @@ final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDele
     /// go to Vditor's own history, so the menu and the editor never disagree.
     func undo() { call("mdeditor.undo()", [:]) }
     func redo() { call("mdeditor.redo()", [:]) }
+
+    func find(_ query: String, preferredIndex: Int = 0, generation: Int = 0, shouldScroll: Bool = true, selectFallback: Bool = false) async -> EditorFindResult {
+        findQuery = query
+        findGeneration = generation
+        guard isReady else { return EditorFindResult(count: 0, index: -1) }
+        return await findResult("return mdeditor.find(query, index, generation, shouldScroll, selectFallback)", arguments: ["query": query, "index": preferredIndex, "generation": generation, "shouldScroll": shouldScroll, "selectFallback": selectFallback])
+    }
+
+    func findNext(generation: Int = 0) async -> EditorFindResult {
+        findGeneration = generation
+        return await findResult("return mdeditor.findNext(generation)", arguments: ["generation": generation])
+    }
+    func findPrevious(generation: Int = 0) async -> EditorFindResult {
+        findGeneration = generation
+        return await findResult("return mdeditor.findPrevious(generation)", arguments: ["generation": generation])
+    }
+
+    func closeFind() {
+        findQuery = ""
+        findGeneration += 1
+        // Submit the clear while still on the caller's main-actor turn. A later find
+        // must enter WebKit's queue after this call, even if its own Task starts first.
+        webView.callAsyncJavaScript("mdeditor.clearFind(); return true", arguments: [:], in: nil, in: .page) { [weak self] result in
+            if case let .failure(error) = result {
+                log.error("js call failed: \(String(describing: error), privacy: .public)")
+            }
+            guard let self, self.isFindBarClosed?() == true, let window = self.webView.window else { return }
+            window.makeFirstResponder(self.webView)
+        }
+    }
+
+    func useSelectionForFind(_ query: String, generation: Int) async -> EditorFindResult {
+        findQuery = query
+        findGeneration = generation
+        guard isReady else { return EditorFindResult(count: 0, index: -1) }
+        return await findResult("return mdeditor.find(query, index, generation)", arguments: ["query": query, "index": 0, "generation": generation])
+    }
+
+    func selectionText() async -> String {
+        (try? await evaluate("return mdeditor.selectionText()")) as? String ?? ""
+    }
+
+    private func findResult(_ script: String, arguments: [String: Any] = [:]) async -> EditorFindResult {
+        guard isReady,
+              let value = try? await evaluate(script, arguments: arguments) as? [String: Any],
+              let count = value["count"] as? Int,
+              let index = value["index"] as? Int else { return EditorFindResult(count: 0, index: -1) }
+        return EditorFindResult(count: count, index: index)
+    }
 
     /// The editor of the key window (or, if the app is not active, the frontmost window with an editor).
     /// The main window answers with its active tab; other windows (tests) are searched, skipping hidden editors.
@@ -167,7 +228,7 @@ final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDele
             preserver = SourcePreserver(original: text, baseline: baseline)
             isReady = true
             webView.pageZoom = zoom
-            focusWhenInWindow()
+            if preserveFindFocusOnReady?() != true { focusWhenInWindow() }
             log.info("editor ready, mode \(self.mode.rawValue, privacy: .public)")
             onReady?()
         case "input":
@@ -176,6 +237,14 @@ final class EditorController: NSObject, WKScriptMessageHandler, WKNavigationDele
             guard merged != text else { return }
             text = merged
             onTextChange?(merged)
+        case "find":
+            guard let query = body["query"] as? String,
+                  query == findQuery,
+                  let generation = body["generation"] as? Int,
+                  generation == findGeneration,
+                  let count = body["count"] as? Int,
+                  let index = body["index"] as? Int else { return }
+            onFindChange?(EditorFindResult(count: count, index: index))
         case "openLink":
             guard let raw = body["url"] as? String, let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
                   ["http", "https", "mailto"].contains(scheme) else { return }
