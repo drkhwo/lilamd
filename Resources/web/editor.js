@@ -475,15 +475,28 @@
   // Links (Visual mode). A click opens the link in the default browser and leaves the caret where it was.
   // While the caret is already inside the link, a click only moves the caret; Cmd+click opens it anyway.
   // Vditor renders a bare URL as plain text, so it is found by its text and painted with a CSS highlight.
-  // Vditor splits text nodes at the caret and does not join them back: adjacent text nodes are read as one text.
-  const URL_RE = /https?:\/\/[^\s<>"`\u200b]+/gi;
+  // One URL can span several nodes: Vditor splits text nodes at the caret and does not join them back, and it wraps
+  // an escape (\_) and an entity (&amp;) in elements of their own. textRun reads them as one text.
+  const URL_RE = /https?:\/\/[^\s<>"`\u200b\u3000-\u303f\uff00-\uffef]+/gi; // full-width punctuation ends a URL
+  const WRAPPED = "[data-type='backslash'], [data-type='html-entity']";
   const isText = (node) => !!node && node.nodeType === Node.TEXT_NODE;
-  function bareURLs(textNode) {
-    const nodes = [textNode];
-    while (isText(nodes[0].previousSibling)) nodes.unshift(nodes[0].previousSibling);
-    while (isText(nodes[nodes.length - 1].nextSibling)) nodes.push(nodes[nodes.length - 1].nextSibling);
+  const joins = (node) => isText(node) || (!!node && node.nodeType === Node.ELEMENT_NODE && node.matches(WRAPPED));
+  function textRun(textNode) {
+    let first = textNode.parentElement.closest(WRAPPED) || textNode;
+    while (joins(first.previousSibling)) first = first.previousSibling;
+    const nodes = [];
+    let next = first;
+    for (; joins(next); next = next.nextSibling) {
+      if (isText(next)) { nodes.push(next); continue; }
+      const walker = document.createTreeWalker(next, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) if (!walker.currentNode.parentElement.closest(".vditor-ir__marker")) nodes.push(walker.currentNode);
+    }
+    return { nodes, parent: first.parentElement, next };
+  }
+
+  function bareURLs({ nodes, parent, next }) {
     const text = nodes.map((n) => n.nodeValue).join("");
-    if (!text.includes("://") || textNode.parentElement.closest("code, a, .vditor-ir__marker, .vditor-ir__preview, [data-type='a']")) return [];
+    if (!text.includes("://") || parent.closest("code, a, .vditor-ir__marker, .vditor-ir__preview, [data-type='a']")) return [];
     const boundary = (offset) => {
       let i = 0;
       while (offset > nodes[i].length) offset -= nodes[i++].length;
@@ -491,8 +504,11 @@
     };
     const sel = getSelection();
     const at = nodes.indexOf(sel.focusNode);
-    const caret = at < 0 ? -1 : nodes.slice(0, at).reduce((sum, n) => sum + n.length, sel.focusOffset);
-    return Array.from(text.matchAll(URL_RE), (m) => {
+    const caret = at < 0 || !sel.isCollapsed ? -1 : nodes.slice(0, at).reduce((sum, n) => sum + n.length, sel.focusOffset);
+    const urls = [];
+    for (const m of text.matchAll(URL_RE)) {
+      // Cut by formatting (https://x.com/*a*/b): the rest of the URL is unknown, so it is not a link.
+      if (m.index + m[0].length === text.length && next?.nodeType === Node.ELEMENT_NODE && !/^W?BR$/.test(next.tagName)) continue;
       let url = m[0];
       // Closing punctuation belongs to the sentence; ")" belongs to the URL only when it is paired there.
       while (/[?!.,:;*_~'\]»”’…]$/.test(url) || (url.endsWith(")") && url.split(")").length > url.split("(").length)) url = url.slice(0, -1);
@@ -500,20 +516,32 @@
       const range = document.createRange();
       range.setStart(...boundary(m.index));
       range.setEnd(...boundary(end));
-      return { url, range, editing: caret > m.index && caret < end };
-    });
+      urls.push({ url, range, editing: caret > m.index && caret < end });
+    }
+    return urls;
   }
 
   function referenceURL(node) {
-    const m = /^\[([^\]]*)\](?:\[([^\]]*)\])?$/.exec(node.textContent);
-    if (!m) return null;
-    const label = (m[2] || m[1]).trim().toLowerCase();
+    const marker = node.querySelector(":scope > .vditor-ir__marker--link"); // "[label]"; absent in the short form [label]
+    const label = (marker || node).textContent.slice(1, -1).trim().toLowerCase();
     for (const block of scroller().querySelectorAll("[data-type='link-ref-defs-block']")) {
       for (const def of block.textContent.matchAll(/^\[([^\]]+)\]:\s*(\S+)/gm)) {
         if (def[1].trim().toLowerCase() === label) return def[2];
       }
     }
     return null;
+  }
+
+  // By the caret, not by Vditor's "expand" class alone: the class sits on the outermost node (a heading, bold text)
+  // and goes away when the window loses the focus. A selection counts only while the link source is shown.
+  function isEditing(node) {
+    const sel = getSelection();
+    if (!node.contains(sel.focusNode) || (!sel.isCollapsed && !node.closest(".vditor-ir__node--expand"))) return false;
+    const before = document.createRange();
+    before.setStart(node, 0);
+    before.setEnd(sel.focusNode, sel.focusOffset);
+    const length = before.toString().length;
+    return length > 0 && length < node.textContent.length;
   }
 
   // The link under the mouse: its URL and whether the caret is inside it. Only links that the app opens count.
@@ -529,11 +557,11 @@
     const node = e.target.closest("[data-type='a'], [data-type='link-ref']");
     if (node) {
       const url = node.dataset.type === "a" ? node.querySelector(":scope > .vditor-ir__marker--link")?.textContent : referenceURL(node);
-      return url ? { url, editing: node.classList.contains("vditor-ir__node--expand") } : null;
+      return url ? { url, editing: isEditing(node) } : null;
     }
     const text = document.caretRangeFromPoint(e.clientX, e.clientY)?.startContainer;
     if (!isText(text) || !root.contains(text)) return null;
-    for (const { url, range, editing } of bareURLs(text)) {
+    for (const { url, range, editing } of bareURLs(textRun(text))) {
       const hit = Array.from(range.getClientRects()).some((r) =>
         e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
       if (hit) return { url, editing };
@@ -544,18 +572,20 @@
   let pressed = null; // state before the mouse button moved the caret
   document.addEventListener("mousedown", (e) => {
     const sel = getSelection();
-    pressed = { editing: !!linkAt(e)?.editing, range: sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null };
+    pressed = { x: e.clientX, y: e.clientY, editing: !!linkAt(e)?.editing, range: sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null };
   }, true);
   document.addEventListener("click", (e) => {
     if (e.target.closest && e.target.closest("a[href]")) e.preventDefault();
     const link = linkAt(e);
     if (!link) return;
-    const sel = getSelection();
-    const plain = e.detail <= 1 && !e.shiftKey && !e.altKey && !e.ctrlKey && sel.isCollapsed && !pressed?.editing;
+    // Not `isCollapsed`: a click on selected text arrives before WebKit clears the selection.
+    const dragged = !!pressed && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > 3;
+    const plain = e.detail <= 1 && !e.shiftKey && !e.altKey && !e.ctrlKey && !dragged && !pressed?.editing;
     if (!e.metaKey && !plain) return;
     e.preventDefault();
     e.stopPropagation();
     if (pressed?.range && scroller().contains(pressed.range.startContainer)) {
+      const sel = getSelection();
       sel.removeAllRanges();
       sel.addRange(pressed.range);
     }
@@ -576,10 +606,13 @@
     if (!root || vditor.getCurrentMode() !== "ir") return;
     const highlight = new Highlight();
     highlight.priority = -1; // under the find highlights
+    const seen = new Set();
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
-      if (isText(walker.currentNode.previousSibling)) continue; // read together with its first sibling
-      for (const { range } of bareURLs(walker.currentNode)) highlight.add(range);
+      if (seen.has(walker.currentNode)) continue;
+      const run = textRun(walker.currentNode);
+      run.nodes.forEach((n) => seen.add(n));
+      for (const { range } of bareURLs(run)) highlight.add(range);
     }
     if (highlight.size) CSS.highlights.set("mdedit-url", highlight);
   }
