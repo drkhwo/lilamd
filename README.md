@@ -63,7 +63,7 @@ In Finder, select any `.md` file and press **Cmd+I**. Under **Open with**, choos
 | Add / delete a table row; raise / lower a heading level | Option+Cmd+= / Option+Cmd+- |
 | Bold / Italic / Link | Cmd+B / Cmd+I / Cmd+K |
 | Undo / Redo | Cmd+Z / Cmd+Shift+Z |
-| Open a link | Cmd+click (Visual mode) |
+| Open a link | Click (Visual mode); Cmd+click while the caret is inside the link |
 | Save / Save As | Cmd+S / Cmd+Shift+S (autosave is on) |
 | New tab / Open file / Close tab | Cmd+N / Cmd+O / Cmd+W |
 | Next tab / previous tab | Ctrl+Tab or Cmd+Shift+] / Ctrl+Shift+Tab or Cmd+Shift+[ |

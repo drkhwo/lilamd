@@ -64,6 +64,7 @@
         if (root && !preserveFocus) root.focus({ preventScroll: true });
         if (scrollRatio) restoreScroll(scrollRatio);
         observeFindRoot();
+        markBareURLs();
         if (findQuery) updateFind(findQuery, findIndex, false);
         post({ type: "ready", baseline: v.getValue(), mode: mode });
       },
@@ -462,7 +463,7 @@
     if (root === event.target || root?.contains(event.target)) scheduleFindRecount();
   }, true);
   let observedRoot = null;
-  const findObserver = new MutationObserver(() => scheduleFindRecount());
+  const findObserver = new MutationObserver(() => { scheduleFindRecount(); scheduleMarkBareURLs(); });
   function observeFindRoot() {
     const root = findRoot();
     if (root === observedRoot) return;
@@ -471,19 +472,118 @@
     if (root) findObserver.observe(root, { subtree: true, childList: true, characterData: true });
   }
 
-  // Cmd+click on a link opens it in the default browser; a plain click only places the caret.
-  document.addEventListener("click", (e) => {
-    const a = e.target.closest && e.target.closest("a[href]");
-    if (a) e.preventDefault();
-    if (!e.metaKey) return;
-    let url = a ? a.getAttribute("href") : null;
-    const node = e.target.closest && e.target.closest("[data-type='a']");
-    if (!url && node) {
-      const m = node.querySelector(".vditor-ir__marker--link");
-      if (m) url = m.textContent;
+  // Links (Visual mode). A click opens the link in the default browser and leaves the caret where it was.
+  // While the caret is already inside the link, a click only moves the caret; Cmd+click opens it anyway.
+  // Vditor renders a bare URL as plain text, so it is found by its text and painted with a CSS highlight.
+  // Vditor splits text nodes at the caret and does not join them back: adjacent text nodes are read as one text.
+  const URL_RE = /https?:\/\/[^\s<>"`\u200b]+/gi;
+  const isText = (node) => !!node && node.nodeType === Node.TEXT_NODE;
+  function bareURLs(textNode) {
+    const nodes = [textNode];
+    while (isText(nodes[0].previousSibling)) nodes.unshift(nodes[0].previousSibling);
+    while (isText(nodes[nodes.length - 1].nextSibling)) nodes.push(nodes[nodes.length - 1].nextSibling);
+    const text = nodes.map((n) => n.nodeValue).join("");
+    if (!text.includes("://") || textNode.parentElement.closest("code, a, .vditor-ir__marker, .vditor-ir__preview, [data-type='a']")) return [];
+    const boundary = (offset) => {
+      let i = 0;
+      while (offset > nodes[i].length) offset -= nodes[i++].length;
+      return [nodes[i], offset];
+    };
+    const sel = getSelection();
+    const at = nodes.indexOf(sel.focusNode);
+    const caret = at < 0 ? -1 : nodes.slice(0, at).reduce((sum, n) => sum + n.length, sel.focusOffset);
+    return Array.from(text.matchAll(URL_RE), (m) => {
+      let url = m[0];
+      // Closing punctuation belongs to the sentence; ")" belongs to the URL only when it is paired there.
+      while (/[?!.,:;*_~'\]»”’…]$/.test(url) || (url.endsWith(")") && url.split(")").length > url.split("(").length)) url = url.slice(0, -1);
+      const end = m.index + url.length;
+      const range = document.createRange();
+      range.setStart(...boundary(m.index));
+      range.setEnd(...boundary(end));
+      return { url, range, editing: caret > m.index && caret < end };
+    });
+  }
+
+  function referenceURL(node) {
+    const m = /^\[([^\]]*)\](?:\[([^\]]*)\])?$/.exec(node.textContent);
+    if (!m) return null;
+    const label = (m[2] || m[1]).trim().toLowerCase();
+    for (const block of scroller().querySelectorAll("[data-type='link-ref-defs-block']")) {
+      for (const def of block.textContent.matchAll(/^\[([^\]]+)\]:\s*(\S+)/gm)) {
+        if (def[1].trim().toLowerCase() === label) return def[2];
+      }
     }
-    if (url) { e.preventDefault(); e.stopPropagation(); post({ type: "openLink", url: url.trim() }); }
+    return null;
+  }
+
+  // The link under the mouse: its URL and whether the caret is inside it. Only links that the app opens count.
+  function linkAt(e) {
+    const link = findLink(e);
+    return link && /^(https?|mailto):/i.test(link.url.trim()) ? link : null;
+  }
+  function findLink(e) {
+    const root = scroller();
+    if (!root || vditor.getCurrentMode() !== "ir" || !e.target.closest || !root.contains(e.target)) return null;
+    const a = e.target.closest("a[href]");
+    if (a) return { url: a.getAttribute("href"), editing: false };
+    const node = e.target.closest("[data-type='a'], [data-type='link-ref']");
+    if (node) {
+      const url = node.dataset.type === "a" ? node.querySelector(":scope > .vditor-ir__marker--link")?.textContent : referenceURL(node);
+      return url ? { url, editing: node.classList.contains("vditor-ir__node--expand") } : null;
+    }
+    const text = document.caretRangeFromPoint(e.clientX, e.clientY)?.startContainer;
+    if (!isText(text) || !root.contains(text)) return null;
+    for (const { url, range, editing } of bareURLs(text)) {
+      const hit = Array.from(range.getClientRects()).some((r) =>
+        e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom);
+      if (hit) return { url, editing };
+    }
+    return null;
+  }
+
+  let pressed = null; // state before the mouse button moved the caret
+  document.addEventListener("mousedown", (e) => {
+    const sel = getSelection();
+    pressed = { editing: !!linkAt(e)?.editing, range: sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null };
   }, true);
+  document.addEventListener("click", (e) => {
+    if (e.target.closest && e.target.closest("a[href]")) e.preventDefault();
+    const link = linkAt(e);
+    if (!link) return;
+    const sel = getSelection();
+    const plain = e.detail <= 1 && !e.shiftKey && !e.altKey && !e.ctrlKey && sel.isCollapsed && !pressed?.editing;
+    if (!e.metaKey && !plain) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (pressed?.range && scroller().contains(pressed.range.startContainer)) {
+      sel.removeAllRanges();
+      sel.addRange(pressed.range);
+    }
+    post({ type: "openLink", url: link.url.trim() });
+  }, true);
+  document.addEventListener("mousemove", (e) => {
+    const link = e.buttons ? null : linkAt(e);
+    document.body.classList.toggle("link-hover", !!link && (e.metaKey || !link.editing));
+  }, true);
+
+  let linkTimer = null;
+  function markBareURLs() {
+    clearTimeout(linkTimer);
+    linkTimer = null;
+    if (!window.CSS || !CSS.highlights || typeof Highlight !== "function") return;
+    CSS.highlights.delete("mdedit-url");
+    const root = scroller();
+    if (!root || vditor.getCurrentMode() !== "ir") return;
+    const highlight = new Highlight();
+    highlight.priority = -1; // under the find highlights
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (isText(walker.currentNode.previousSibling)) continue; // read together with its first sibling
+      for (const { range } of bareURLs(walker.currentNode)) highlight.add(range);
+    }
+    if (highlight.size) CSS.highlights.set("mdedit-url", highlight);
+  }
+  function scheduleMarkBareURLs() { clearTimeout(linkTimer); linkTimer = setTimeout(markBareURLs, 200); }
 
   // Cmd+= / Cmd+- belong to View > Zoom. Stop Vditor seeing them, then let AppKit route them to the menu. Vditor's own Cmd+= / Cmd+-
   // (table: add / delete row; heading: level up / down) move to Opt+Cmd+= / Opt+Cmd+-, re-sent here as
@@ -559,6 +659,7 @@
     findPrevious(generation = nativeFindGeneration) { nativeFindGeneration = generation; return stepFind(-1); },
     clearFind() { findQuery = ""; closeFind(); findIndex = -1; },
     selectionText,
+    markBareURLs,
     getValue() { return vditor ? vditor.getValue() : null; },
     get instance() { return vditor; },
     root() { return scroller(); },

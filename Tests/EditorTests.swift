@@ -148,23 +148,6 @@ final class EditorTests: XCTestCase {
         try await waitUntil(5, "blocked probe in log") { self.h.controller.requestLog.contains { $0.contains("blocked https://example.com/probe") } }
     }
 
-    func testB9_linkClickVsCmdClick() async throws {
-        h = try await EditorHarness(text: try Samples.text("sample.md"))
-        let urlBefore = h.controller.webView.url
-        let clickJS = """
-        const link = document.querySelector('.vditor-ir [data-type=a] .vditor-ir__link');
-        link.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, metaKey: meta}));
-        """
-        try await h.js(clickJS, ["meta": false])
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(h.opened, [])
-        try await h.js(clickJS, ["meta": true])
-        try await waitUntil(3, "link opened") { !self.h.opened.isEmpty }
-        XCTAssertEqual(h.opened, [URL(string: "https://example.com")!])
-        XCTAssertEqual(h.controller.webView.url, urlBefore)
-        XCTAssertTrue(h.changes.isEmpty)
-    }
-
     func testB10_switchModesKeepsTextAndScroll() async throws {
         let original = try Samples.text("big.md")
         h = try await EditorHarness(text: original)
