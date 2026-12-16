@@ -21,6 +21,9 @@ LilaMD does one thing: it opens Markdown files and edits them. It has no vault, 
   only that paragraph on disk — untouched blocks keep their original bytes.
 - **Tabs in one window.** Every file you open (Finder, Cmd+O, Open Recent, drag and drop) opens as a tab.
   A file that is already open is not opened twice: its tab comes to the front.
+- **Start screen** with recent and pinned files, search, and "Restore last session". Turn on "Always reopen my
+  tabs" to get your tabs back at every launch.
+- **Find in document** (Cmd+F) in both modes. There is no Replace yet.
 - **Autosave**, as in Notes: a file is written 2 s after your last edit and when you switch to another app.
   Closing a tab or the window, or quitting, writes the file first and does not ask. Cmd+S saves now.
   Only a new Untitled document with text asks Save / Don't Save / Cancel.
@@ -63,6 +66,7 @@ In Finder, select any `.md` file and press **Cmd+I**. Under **Open with**, choos
 | Add / delete a table row; raise / lower a heading level | Option+Cmd+= / Option+Cmd+- |
 | Bold / Italic / Link | Cmd+B / Cmd+I / Cmd+K |
 | Undo / Redo | Cmd+Z / Cmd+Shift+Z |
+| Find / next / previous match / find the selected text | Cmd+F / Cmd+G / Cmd+Shift+G / Cmd+E |
 | Open a link | Click (Visual mode); Cmd+click while the caret is inside the link |
 | Save / Save As | Cmd+S / Cmd+Shift+S (autosave is on) |
 | New tab / Open file / Close tab | Cmd+N / Cmd+O / Cmd+W |
@@ -89,7 +93,7 @@ To open files from Terminal, add `alias lilamd='open -a LilaMD'` to `~/.zshrc`, 
   Duplicate or Revert To Saved, and you cannot rename a file by clicking the window title. Use Time Machine or
   git to go back, and Finder to rename or move a file (tab menu → Reveal in Finder).
 - **iCloud Drive and network drives are not tested.** LilaMD does not coordinate its writes with sync services.
-- Tabs are not restored after the app restarts. A tab cannot be moved to its own window.
+- A tab cannot be moved to its own window. Links to local files (`other.md`) do not open.
 - **Memory with many tabs.** Every tab keeps its own editor in memory (so undo survives tab switches), and
   hidden tabs are not unloaded. 10 tabs with a 6000-line file take about 1.6 GB in WebKit processes
   (about 2.9 GB footprint). Close tabs you do not need.
